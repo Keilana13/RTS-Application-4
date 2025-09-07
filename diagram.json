@@ -10,7 +10,13 @@
       "left": -4.76,
       "attrs": { "builder": "esp-idf" }
     },
-    { "type": "wokwi-led", "id": "led1", "top": 44.4, "left": 176.6, "attrs": { "color": "red" } },
+    {
+      "type": "wokwi-led",
+      "id": "led1",
+      "top": 44.4,
+      "left": 176.6,
+      "attrs": { "color": "cyan" }
+    },
     {
       "type": "wokwi-resistor",
       "id": "r1",
@@ -24,7 +30,7 @@
     [ "esp:RX", "$serialMonitor:TX", "", [] ],
     [ "led1:C", "esp:GND.3", "black", [ "v0" ] ],
     [ "led1:A", "r1:2", "green", [ "v0" ] ],
-    [ "r1:1", "esp:2", "green", [ "v0" ] ]
+    [ "r1:1", "esp:16", "green", [ "v0" ] ]
   ],
   "dependencies": {}
 }

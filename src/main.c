@@ -1,268 +1,168 @@
 /* --------------------------------------------------------------
-   Application: 03 - Rev1
-   Release Type: Baseline Multitask Skeleton Starter Code 
-   Class: Real Time Systems - Fall 2025
-   AI Use: Commented inline
+   Application: 04 - Rev1
+   Release Type: Use of Memory Based Task Communication
+   Class: Real Time Systems - Su 2025
+   Author: [M Borowczak] 
+   Email: [mike.borowczak@ucf.edu]
+   Company: [University of Central Florida]
+   Website: theDRACOlab.com
+   AI Use: Please commented inline where you use(d) AI
 ---------------------------------------------------------------*/
+
 #include <stdio.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
 #include "driver/gpio.h"
 #include "driver/adc.h"
-#include <string.h>
-#include "math.h"
-#include "freertos/semphr.h"
+#include "esp_log.h"
 
 // pins
-#define LED_PIN GPIO_NUM_2  // Using GPIO2 for the LED
-#define BUTTON_GPIO GPIO_NUM_4  // Using GPIO4 for the push button
-#define LDR_PIN GPIO_NUM_32  // Using GPIO32 for the LDR
-#define LDR_ADC_CHANNEL ADC_CHANNEL_4 // Using ADC component for LDR (GPIO32)
-#define AVG_WINDOW 10
-#define SENSOR_BUFFER_SIZE 50  // buffer log for 50 readings
+#define LED_GREEN GPIO_NUM_5 // heartbeat LED
+#define LED_RED   GPIO_NUM_4 // alert LED
+#define BUTTON_PIN GPIO_NUM_18
+#define POT_ADC_CHANNEL ADC1_CHANNEL_6 // GPIO34
 
-// global buffer to store light sensor readings
-float sensor_buffer_log[SENSOR_BUFFER_SIZE];
-int buffer_index = 0;
+#define MAX_COUNT_SEM 10 
+// TODO 7: Based ont the speed of events; 
+//can you adjust this MAX Semaphore Counter to not miss a high frequency threshold events
+//over a 30 second time period, e.g., assuming that the sensor exceeds the threshold of 30 seconds, 
+//can you capture every event in your counting semaphore? what size do you need?
 
-// global variable for heartbeat status
-bool heartbeat_stable = true;
 
-// Synchronization
-static SemaphoreHandle_t xLogMutex;  // Hand off access to the buffer log!
-static SemaphoreHandle_t xButtonSem;  // Hand off on button press!
+// Threshold for analog sensor
+// min/max of the adc raw reading: 0 - 4095
+#define SENSOR_THRESHOLD 100
 
-// ISR: Triggered on button press
-void IRAM_ATTR button_isr_handler(void *arg) {
-    BaseType_t xHigherPrioTaskWoken = pdFALSE;
-    xSemaphoreGiveFromISR(xButtonSem, &xHigherPrioTaskWoken);
-    portYIELD_FROM_ISR(xHigherPrioTaskWoken);
-}
+// Handles for semaphores and mutex - you'll initialize these in the main program
+SemaphoreHandle_t sem_button;
+SemaphoreHandle_t sem_sensor;
+SemaphoreHandle_t print_mutex;
 
-// Toggles LED every 1.4s (2.8s period, 1.4s on and off) which is synced to patient's heartbeat 
-// (disabled print functionality for clarity)
-void LED_heartbeat(void *pvParameters) {
+volatile int SEMCNT = 0; //You may not use this value in your logic -- but you can print it if you wish
+
+// heartbeat led to cycle once per second (on for 1s, off for 1s)
+void heartbeat_task(void *pvParameters) {
     bool led_status = false;
-    // TickType_t lastTick = 0;
     while (1) {
-        // Copilot. Accessed 2025-09-05. Prompt: "how would i print the time that each task is excuted to find out the real period of each task in ms?" Generated using Copilot.
-        // TickType_t currentTick = xTaskGetTickCount();
-        // printf("[LEDHeartbeat] Executed at: %lu ms, Period: %lu ms\n", currentTick * portTICK_PERIOD_MS, (currentTick - lastTick) * portTICK_PERIOD_MS);
-        // lastTick = currentTick;
-
-        // Toggle LED status
         led_status = !led_status;
-        gpio_set_level(LED_PIN, led_status);
-        // Wait 1400ms for next toggle
-        vTaskDelay(pdMS_TO_TICKS(1400));
+        gpio_set_level(LED_GREEN, led_status);
+        vTaskDelay(pdMS_TO_TICKS(1000));
     }
 }
 
-// Prints console message of patient vitals every 7s
-void print_vitals(void *pvParameters) {
-    // Counter for number of prints
-    int count = 0;
-    // Last tick time
-    // TickType_t lastTick = 0;
+// reads raw potentiometer value every 100ms
+void sensor_task(void *pvParameters) {
+    bool below_threshold = true; // record previous state
     while (1) {
-        // Copilot. Accessed 2025-09-05. Prompt: "how would i print the time that each task is excuted to find out the real period of each task in ms?" Generated using Copilot.
+        int heartbeat_val = adc1_get_raw(POT_ADC_CHANNEL);
 
-        // // Get current tick count
-        // TickType_t currentTick = xTaskGetTickCount();
-        // // Print task execution time and period
-        // printf("[PrintVitals] Executed at: %lu ms, Period: %lu ms\n", currentTick * portTICK_PERIOD_MS, (currentTick - lastTick) * portTICK_PERIOD_MS);
-        // // Update last tick time
-        // lastTick = currentTick;
+        // serial print to log the raw sensor value (mutex protected)
+        xSemaphoreTake(print_mutex, portMAX_DELAY);
+        printf("[sensor_task]: Value: %d\n", heartbeat_val);
+        xSemaphoreGive(print_mutex);
 
-        if (heartbeat_stable) {
-            // Print stable vitals message
-            printf("[PrintVitals] Status[%d]: Stable; average bpm\n", count++);
+        // checking if current hearbeat is above the threshold and 
+        // if the previous heartbeat was below threshold = rising edge
+        if (heartbeat_val > SENSOR_THRESHOLD && below_threshold) {
+            if(SEMCNT < MAX_COUNT_SEM+1) SEMCNT++; // DO NOT REMOVE THIS LINE
+            // uses a counting semaphore to signal event
+            xSemaphoreGive(sem_sensor);  // Signal sensor event
         }
-        else {
-            // Print unstable vitals message
-            printf("[PrintVitals] Status[%d]: Patient unstable; check alert!\n", count++);
+
+        // update the below_threshold state
+        if (heartbeat_val <= SENSOR_THRESHOLD) {
+            below_threshold = true;
+        } else {
+            below_threshold = false;
         }
-        // Wait 7000ms (7s) for next print
-        vTaskDelay(pdMS_TO_TICKS(7000));
+
+        // delays for 100ms before next reading
+        vTaskDelay(pdMS_TO_TICKS(100));
     }
 }
 
-// sensor reading every 300ms
-void light_sensor_task(void *pvParameters) {
-    // Configure ADC (12-bit width, 0-3.3V range with 11dB attenuation)
-    // adc1_config_width(ADC_WIDTH_BIT_12);
-    // adc1_config_channel_atten(LDR_ADC_CHANNEL, ADC_ATTEN_DB_11);
-
-    // Variables to compute LUX
-    int raw;
-    float Vmeasure = 0.;
-    float Rmeasure = 0.;
-    float lux = 0.;
-
-    // Constants for LUX calculation
-    float GAMMA = 0.7;
-    float RL = 50;
-    float Vsource = 3.3;
-    float ADC_Range = 4096;
-    float Rfixed = 10000;
-
-    // Variables for moving average
-    int luxreadings[AVG_WINDOW] = {0};
-    int idx = 0;
-    float sum = 0;
-    // Threshold for alert
-    int SENSOR_THRESHOLD = 100;
-
-    // Pre-fill the readings array with an initial sample to avoid startup anomaly
-    for(int i = 0; i < AVG_WINDOW; ++i) {
-        raw =  adc1_get_raw(LDR_ADC_CHANNEL);
-        Vmeasure = (raw/ADC_Range) * Vsource;
-        Rmeasure = (Rfixed * Vmeasure) / (1 - (Vmeasure/Vsource));
-        lux = pow(RL * 1e3 * pow(10, GAMMA) / Rmeasure, (1 / GAMMA));
-        luxreadings[i] = lux;
-        sum += luxreadings[i];
-    }
-
-    // used for delay
-    const TickType_t periodTicks = pdMS_TO_TICKS(300); // 300 ms period
-    // Before entering the loop, get the current tick count
-    TickType_t lastWakeTime = xTaskGetTickCount(); // initialize last wake time 
-
-    // used for time period calculation
-    // TickType_t currentTime = pdTICKS_TO_MS( xTaskGetTickCount() );
-    // TickType_t previousTime = 0;
-
+// emergency alert button to request intervention
+void button_task(void *pvParameters) {
+    int previous_button_state = 1; // record previous button state; 1 for pullup
     while (1) {
-        // Read current sensor value
-        raw = adc1_get_raw(LDR_ADC_CHANNEL);
-        //printf("**raw **: Sensor %d\n", raw); // debug print
-
-        // Compute LUX
-        Vmeasure = (raw/ADC_Range) * Vsource;
-        Rmeasure = Rfixed * (Vmeasure / (Vsource - Vmeasure));
-        lux = pow(RL * 1e3 * pow(10, GAMMA) / Rmeasure, (1 / GAMMA));
-        //printf("**LUX**: Sensor %0.2f\n", lux); // debug print
-
-        // wait/lock mutex for 20ms to store sensor readings in the buffer log
-        if (xSemaphoreTake(xLogMutex, pdMS_TO_TICKS(20))){
-            sensor_buffer_log[buffer_index] = lux;
-            // circular buffer: stores the newest 50 readings, overwriting old data when full
-            buffer_index = (buffer_index + 1) % SENSOR_BUFFER_SIZE;
-            xSemaphoreGive(xLogMutex);  // give up the semaphore
-        }
-
-        // Update moving average buffer
-        sum -= luxreadings[idx];       // remove oldest value from sum
+        int state = gpio_get_level(BUTTON_PIN);
         
-        luxreadings[idx] = lux;        // place new reading
-        sum += lux;                 // add new value to sum
-        idx = (idx + 1) % AVG_WINDOW;
-        int avg = sum / AVG_WINDOW; // compute average
-        //printf("**AVG**: Sensor %d\n", avg); // debug print
-
-        // if avg heartbeat exceeds threshold (100 bpm), print alert
-        if (avg >= SENSOR_THRESHOLD) {
-            heartbeat_stable = false;
-            printf("**Alert**: Heartbeat average %d bpm is too high; exceeds threshold of %d bpm!\n", avg, SENSOR_THRESHOLD);
-        } 
-        else {
-            heartbeat_stable = true;
-          printf("Heartbeat average within normal range: %d bpm\n", avg);
+        // semaphore triggered on falling edge = a button press (signal was high, now low)
+        if (state == 0 && previous_button_state == 1) {
+            xSemaphoreGive(sem_button);
+            // console print indicating button was pressed (mutex protected)
+            xSemaphoreTake(print_mutex, portMAX_DELAY);
+            printf("[button_task]: Emergency Button Pressed! Help Patient\n");
+            xSemaphoreGive(print_mutex);
         }
-
-        // // print out time period
-        // previousTime = currentTime;
-        // currentTime = pdTICKS_TO_MS( xTaskGetTickCount());
-        // printf("Heartbeat period: %lu ms\n", currentTime - previousTime);
-
-        // delays until the next cycle to maintain a consistent period
-        vTaskDelayUntil(&lastWakeTime, periodTicks);
-    }
-}
-
-// wait for button, "compress" and dump log
-void logger_task(void *arg) {
-    while (1) {
-        // Block until ISR signals button press
-        if (xSemaphoreTake(xButtonSem, portMAX_DELAY) == pdTRUE) {
-            printf("UCF-DEMO> Logger: Button semaphore received\n");
+        
+        previous_button_state = state; // update previous button state
             
-            // create a local copy of the buffer
-            float copy[SENSOR_BUFFER_SIZE];
-            int count = 0;
-            printf("UCF-DEMO> Logger: Local array created\n");
-
-            // Lock mutex to read from buffer
-            if (xSemaphoreTake(xLogMutex, pdMS_TO_TICKS(100))) {
-                printf("UCF-DEMO> Logger: Mutex acquired\n");
-                // copy the buffer log to local copy
-                memcpy(copy, sensor_buffer_log, sizeof(copy));
-                printf("UCF-DEMO> Logger: Buffer copied\n");
-                count = buffer_index;
-                
-                // Debug: Print first 10 values to see what's in the buffer
-                printf("UCF-DEMO> First 10 buffer values: ");
-                for (int i = 0; i < 10; i++) {
-                    printf("%.1f ", copy[i]);
-                }
-                printf("\n");
-                // give up the mutex
-                xSemaphoreGive(xLogMutex);
-                printf("UCF-DEMO> Logger: Mutex released\n");
-            }
-
-            // Simulate compression (calculate stats)
-            float min = 4095.0, max = 0.0;
-            float sum = 0.0;
-            for (int i = 0; i < SENSOR_BUFFER_SIZE; i++) {
-                if (copy[i] < min) min = copy[i];
-                if (copy[i] > max) max = copy[i];
-                sum += copy[i];
-            }
-
-            float avg = sum / SENSOR_BUFFER_SIZE;
-            printf("UCF-DEMO> [LOG DUMP] readings %d: min=%.2f, max=%.2f, avg=%.2f\n", count, min, max, avg);
-            printf("UCF-DEMO> Logger: Task complete\n");
-        }
+        vTaskDelay(pdMS_TO_TICKS(10)); // Do Not Modify This Delay!
     }
 }
 
-void app_main() {
-    // LED Config
-    gpio_reset_pin(LED_PIN);
-    gpio_set_direction(LED_PIN, GPIO_MODE_OUTPUT);
+// waits on either the sensor or button semaphores and performs actions
+void event_handler_task(void *pvParameters) {
+    while (1) {
+        // if sensor event occurred, print alert and blink red LED
+        if (xSemaphoreTake(sem_sensor, 0)) {
+            //printf("debug print: %d\n", SEMCNT);
+            SEMCNT--;  // DO NOT MODIFY THIS LINE
 
-    // ADC Config for LDR
-    gpio_reset_pin(LDR_PIN);
-    gpio_set_direction(LDR_PIN, GPIO_MODE_INPUT);
-    adc1_config_width(ADC_WIDTH_BIT_12); // 12-bit ADC resolution
-    adc1_config_channel_atten(LDR_ADC_CHANNEL, ADC_ATTEN_DB_11); // 11dB attenuation
+            xSemaphoreTake(print_mutex, portMAX_DELAY);
+            printf("Sensor event: High Heartbeat Set! Check Patient\n");
+            xSemaphoreGive(print_mutex);
 
-    // Button Config
-    gpio_reset_pin(BUTTON_GPIO);
-    gpio_set_direction(BUTTON_GPIO, GPIO_MODE_INPUT);
-    gpio_pullup_en(BUTTON_GPIO);
+            gpio_set_level(LED_RED, 1);
+            vTaskDelay(pdMS_TO_TICKS(100));
+            gpio_set_level(LED_RED, 0);
+        }
 
-    // Create semaphores for the buffer log and button press
-    xLogMutex = xSemaphoreCreateMutex();
-    xButtonSem = xSemaphoreCreateBinary();
-    // checks that the semaphores were created successfully
-    assert(xLogMutex && xButtonSem);
+        // if button event occurred, print alert and blink red LED 
+        if (xSemaphoreTake(sem_button, 0)) {
+            xSemaphoreTake(print_mutex, portMAX_DELAY);
+            printf("Button event: System alert triggered!\n");
+            xSemaphoreGive(print_mutex);
 
-    // Install GPIO ISR service
-    gpio_install_isr_service(0);
-    printf("UCF-DEMO> configuring button\n");
+            gpio_set_level(LED_RED, 1);
+            vTaskDelay(pdMS_TO_TICKS(300));
+            gpio_set_level(LED_RED, 0);
+        }
 
-    // ISR setup
-    // sets when the interrupt triggers: on the falling edge (button press)
-    gpio_set_intr_type(BUTTON_GPIO, GPIO_INTR_NEGEDGE);
-    // registers the interrupt handler: button_isr_handler
-    gpio_isr_handler_add(BUTTON_GPIO, button_isr_handler, NULL);
+        vTaskDelay(pdMS_TO_TICKS(10)); // Idle delay to yield CPU
+    }
+}
 
-    // tasks creation all on core 1
-    // (function, readable_name, stack_size, parameter_passed, priority, task_handle, core 1 or 0)
-    xTaskCreatePinnedToCore(LED_heartbeat, "LEDHeartbeat", 2048, NULL, 0, NULL, 1); // low priority
-    xTaskCreatePinnedToCore(print_vitals, "PrintVitals", 4096, NULL, 0, NULL, 1); // low priority
-    xTaskCreatePinnedToCore(light_sensor_task, "LightSensorTask", 4096, NULL, 1, NULL, 1); // medium priority
-    xTaskCreatePinnedToCore(logger_task, "Logger", 4096, NULL, 2, NULL, 1); // high priority
+void app_main(void) {
+    // Configure output LEDs
+    gpio_config_t io_conf = {
+        .pin_bit_mask = (1ULL << LED_GREEN) | (1ULL << LED_RED),
+        .mode = GPIO_MODE_OUTPUT,
+    };
+    gpio_config(&io_conf);
+
+    // Configure input button
+    gpio_config_t btn_conf = {
+        .pin_bit_mask = (1ULL << BUTTON_PIN),
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_ENABLE
+    };
+    gpio_config(&btn_conf);
+
+    // Configure ADC
+    adc1_config_width(ADC_WIDTH_BIT_12);
+    adc1_config_channel_atten(POT_ADC_CHANNEL, ADC_ATTEN_DB_11);
+
+    // Create sync primitives
+    sem_button = xSemaphoreCreateBinary();
+    sem_sensor = xSemaphoreCreateCounting(MAX_COUNT_SEM, 0);
+    print_mutex = xSemaphoreCreateMutex();
+
+    // Create tasks
+    xTaskCreate(heartbeat_task, "heartbeat", 2048, NULL, 1, NULL);
+    xTaskCreate(sensor_task, "sensor", 2048, NULL, 2, NULL);
+    xTaskCreate(button_task, "button", 2048, NULL, 3, NULL);
+    xTaskCreate(event_handler_task, "event_handler", 2048, NULL, 2, NULL);
 }
